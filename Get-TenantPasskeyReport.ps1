@@ -43,11 +43,6 @@ $RequiredScopes = @('User.Read.All', 'UserAuthenticationMethod.Read.All')
 $Context = Get-MgContext
 if (-not $Context) {
     Connect-MgGraph -Scopes $RequiredScopes -NoWelcome -ErrorAction Stop
- } elseif ($Context.AuthType -eq 'Delegated') {
-     $MissingScopes = @($RequiredScopes | Where-Object { $_ -notin $Context.Scopes })
-     if ($MissingScopes.Count -gt 0) {
-         Connect-MgGraph -TenantId $Context.TenantId -Scopes $RequiredScopes -NoWelcome -ErrorAction Stop
-     }
 }
 #endregion
 
