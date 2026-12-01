@@ -10,7 +10,9 @@
        users are excluded to keep run time manageable in large tenants.
     2. Retrieves each user's FIDO2 methods using Graph $batch requests (20 per batch),
        keeping the association between each passkey and its owner. Progress displays
-       the percentage and number of users queried.
+       the percentage and number of users processed. Throttled requests are retried
+       up to three times, respecting Retry-After. Unresolved failures are reported and
+       any partial CSV is labeled incomplete.
     3. After collecting Entra data, resolves each AAGUID's friendly name using
        Get-FidoMdsAaguidList (Get-FidoMdsAaguidList.ps1 in this folder). It merges the
        signature-validated FIDO Alliance MDS BLOB (https://mds3.fidoalliance.org/) with the
@@ -75,7 +77,9 @@ Write-Host "Found $($PasskeyUsers.Count) user(s) to check for registered passkey
 
 #region Retrieve FIDO2 methods per user via Graph $batch (keeps user <-> passkey association)
 $Report = [System.Collections.Generic.List[System.Object]]::new()
+$FailedUsers = [System.Collections.Generic.List[System.Object]]::new()
 $MgBatchSize = 20
+$MaxRetries = 3
 
 if ($PasskeyUsers.Count -gt 0) {
     Write-Progress "Getting passkey details for enumerated users" -Status "0% (0 of $($PasskeyUsers.Count) users queried)" -PercentComplete 0
@@ -97,60 +101,107 @@ for ($i = 0; $i -lt $PasskeyUsers.Count; $i += $MgBatchSize) {
         }
     }
 
-    $RequestParams = @{
-        'Method'      = 'Post'
-        'Uri'         = 'https://graph.microsoft.com/beta/$batch'
-        'ContentType' = 'application/json'
-        'Body'        = @{ 'requests' = @($Requests) } | ConvertTo-Json -Depth 5
-    }
-
-    try {
-        $Result = Invoke-MgGraphRequest @RequestParams -Verbose:$false
-    } catch {
-        throw "Batch request for FIDO2 methods failed. Error: $_"
-    }
-
-    foreach ($Response in $Result.responses) {
-        $User = $RequestMap["$($Response.id)"]
-        if ($Response.status -ne 200) {
-            Write-Warning "Failed to get FIDO2 methods for $($User.UserPrincipalName) (HTTP $($Response.status))."
-            continue
+    for ($Attempt = 0; $Requests.Count -gt 0; $Attempt++) {
+        $PendingMap = @{}
+        foreach ($Request in $Requests) {
+            $PendingMap[$Request.Id] = $Request
         }
-        foreach ($Fido in $Response.body.value) {
-            # Skip users without passkeys (empty value collection falls through naturally)
-            $AAGUID = "$($Fido.aaGuid)".ToLowerInvariant()
+        $RequestParams = @{
+            'Method'      = 'Post'
+            'Uri'         = 'https://graph.microsoft.com/beta/$batch'
+            'ContentType' = 'application/json'
+            'Body'        = @{ 'requests' = @($Requests) } | ConvertTo-Json -Depth 5
+        }
 
-            $FriendlyName = if (-not [string]::IsNullOrWhiteSpace($Fido.model)) {
-                $Fido.model
-            } else {
-                'Unknown'
+        try {
+            $Result = Invoke-MgGraphRequest @RequestParams -Verbose:$false -ErrorAction Stop
+        } catch {
+            throw "Batch request for FIDO2 methods failed. Error: $_"
+        }
+
+        $RetryRequests = [System.Collections.Generic.List[System.Object]]::new()
+        $RetryDelay = 0
+        foreach ($Response in $Result.responses) {
+            $ResponseId = "$($Response.id)"
+            if (-not $PendingMap.ContainsKey($ResponseId)) {
+                throw "Batch response contained an unexpected or duplicate request ID '$ResponseId'."
             }
+            $Request = $PendingMap[$ResponseId]
+            $PendingMap.Remove($ResponseId)
+            $User = $RequestMap[$ResponseId]
 
-            $PasskeyType = switch ("$($Fido.passkeyType)") {
-                'deviceBound' { 'Device-bound' }
-                'synced' { 'Synced' }
-                default { 'Unknown' }
+            if ($Response.status -eq 429 -and $Attempt -lt $MaxRetries) {
+                $Delay = [int][math]::Pow(2, $Attempt)
+                $RetryAfter = "$($Response.headers.'Retry-After')"
+                $Seconds = 0
+                $RetryDate = [DateTimeOffset]::MinValue
+                if ([int]::TryParse($RetryAfter, [ref]$Seconds) -and $Seconds -ge 0) {
+                    $Delay = $Seconds
+                } elseif ([DateTimeOffset]::TryParse($RetryAfter, [ref]$RetryDate)) {
+                    $Delay = [int][math]::Min([int]::MaxValue, [math]::Max(0, [math]::Ceiling(($RetryDate - [DateTimeOffset]::UtcNow).TotalSeconds)))
+                }
+                $RetryDelay = [math]::Max($RetryDelay, $Delay)
+                $RetryRequests.Add($Request)
+                continue
             }
+            if ($Response.status -ne 200) {
+                $FailedUsers.Add($User)
+                Write-Warning "Failed to get FIDO2 methods for $($User.UserPrincipalName) (HTTP $($Response.status))."
+                continue
+            }
+            foreach ($Fido in $Response.body.value) {
+                $AAGUID = "$($Fido.aaGuid)".ToLowerInvariant()
 
-            $Report.Add([PSCustomObject]@{
-                    UserPrincipalName   = $User.UserPrincipalName
-                    DisplayName         = $User.DisplayName
-                    ObjectID            = $User.Id
-                    AAGUID              = $AAGUID
-                    PasskeyFriendlyName = $FriendlyName
-                    PasskeyType         = $PasskeyType
-                })
+                $FriendlyName = if (-not [string]::IsNullOrWhiteSpace($Fido.model)) {
+                    $Fido.model
+                } else {
+                    'Unknown'
+                }
+
+                $PasskeyType = switch ("$($Fido.passkeyType)") {
+                    'deviceBound' { 'Device-bound' }
+                    'synced' { 'Synced' }
+                    default { 'Unknown' }
+                }
+
+                $Report.Add([PSCustomObject]@{
+                        UserPrincipalName   = $User.UserPrincipalName
+                        DisplayName         = $User.DisplayName
+                        ObjectID            = $User.Id
+                        AAGUID              = $AAGUID
+                        PasskeyFriendlyName = $FriendlyName
+                        PasskeyType         = $PasskeyType
+                    })
+            }
+        }
+        foreach ($MissingId in $PendingMap.Keys) {
+            $User = $RequestMap[$MissingId]
+            $FailedUsers.Add($User)
+            Write-Warning "No FIDO2 methods response was returned for $($User.UserPrincipalName)."
+        }
+
+        $Requests = $RetryRequests.ToArray()
+        if ($Requests.Count -gt 0) {
+            Write-Warning "Retrying $($Requests.Count) throttled request(s) after $RetryDelay second(s) (retry $($Attempt + 1) of $MaxRetries)."
+            Start-Sleep -Seconds $RetryDelay
         }
     }
     $ProcessedUsers = $LastItem + 1
     $PercentComplete = [int][math]::Floor($ProcessedUsers * 100.0 / $PasskeyUsers.Count)
-    Write-Progress "Getting passkey details for enumerated users" -Status "$PercentComplete% ($ProcessedUsers of $($PasskeyUsers.Count) users queried)" -PercentComplete $PercentComplete
+    Write-Progress "Getting passkey details for enumerated users" -Status "$PercentComplete% ($ProcessedUsers of $($PasskeyUsers.Count) users processed; $($FailedUsers.Count) failed)" -PercentComplete $PercentComplete
 }
 Write-Progress "Getting passkey details for enumerated users" -Completed
 #endregion
 
+if ($FailedUsers.Count -gt 0) {
+    Write-Warning "INCOMPLETE inventory: failed to retrieve passkeys for $($FailedUsers.Count) of $($PasskeyUsers.Count) user(s)."
+}
 if ($Report.Count -eq 0) {
-    Write-Host "No registered passkeys found in the tenant."
+    if ($FailedUsers.Count -gt 0) {
+        Write-Host "No registered passkeys found among successfully queried users; the inventory is incomplete."
+    } else {
+        Write-Host "No registered passkeys found in the tenant."
+    }
     return
 }
 
@@ -182,7 +233,7 @@ $Report | Format-Table UserPrincipalName, DisplayName, AAGUID, PasskeyFriendlyNa
 $ExportChoice = Read-Host "Export results to CSV? (Y/N)"
 if ($ExportChoice -match '^[Yy]') {
     $Timestamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-    $FileName = "Passkey-Report-$Timestamp.csv" -replace '[\\/:*?"<>|]', '-'
+    $FileName = if ($FailedUsers.Count -gt 0) { "Passkey-Report-Incomplete-$Timestamp.csv" } else { "Passkey-Report-$Timestamp.csv" }
     $Report | Export-Csv -Path ".\$FileName" -NoTypeInformation -Encoding UTF8
     Write-Host "Exported to .\$FileName"
 }
